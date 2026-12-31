@@ -1,15 +1,16 @@
 import argparse
 import heapq
-import math
-import random
-import sys
+import os
+from pathlib import Path
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
+
 import numpy as np
 import pandas as pd
 from scipy.stats import truncnorm
-import matplotlib.pyplot as plt
+
+from charging_data import EXAMPLE, input_folder, read_inputs
 
 KW_PER_STATION: int = 6
 SECS_PER_HOUR: int = 3600
@@ -18,7 +19,7 @@ CABLE_CAPACITY: Dict[int, int] = {0: 1000, **{i: 200 for i in range(1, 10)}}
 PARKING_STATIONS: Dict[int, int] = {1: 60, 2: 80, 3: 60, 4: 70, 5: 60, 6: 60, 7: 50}
 PARKING_FIRST_CHOICE = np.array([0.15, 0.15, 0.15, 0.20, 0.15, 0.10, 0.10])
 
-# Network topology: parking places and their cable paths
+# Cable IDs from the substation to each parking area.
 PARKING_PATHS: Dict[int, Tuple[int, ...]] = {
     1: (0, 1, 2),
     2: (0, 1, 3),
@@ -29,54 +30,29 @@ PARKING_PATHS: Dict[int, Tuple[int, ...]] = {
     7: (0, 5, 6),
 }
 
+# Start hour, end hour (exclusive), euro cents per kWh.
 PRICE_LEVELS = [
-    (0, 8, 16),  # 00-08h
-    (8, 16, 18),  # 08-16h
-    (16, 20, 22),  # 16-20h
-    (20, 24, 20),  # 20-24h
+    (0, 8, 16),
+    (8, 16, 18),
+    (16, 20, 22),
+    (20, 24, 20),
 ]
 
-DATA_FOLDER = "./input/"
-OUTPUT_FOLDER = "./output/"
-DEF_CSV_KWARGS = dict(sep=";", decimal=",", engine="python")
-
-
-def normalise_data(csv_name: str, value_col: str, prob_col: str) -> Tuple[np.ndarray, np.ndarray]:
-    df = pd.read_csv(f"{DATA_FOLDER}/{csv_name}", **DEF_CSV_KWARGS)
-    values = df[value_col].values.astype(float)
-    probs = df[prob_col].values.astype(float)
-    probs /= probs.sum()
-    return values, probs
-
-
-ARRIVAL_HOURS, ARRIVAL_PROBS = normalise_data(
-    "arrival_hours.csv", "Arrival_hour", "Share of charging transactions")
-CHARGE_KWH, CHARGE_PROBS = normalise_data(
-    "charging_volume.csv", "Charging volume [kWh]", "Share of charging transactions")
-CONN_HOURS, CONN_PROBS = normalise_data(
-    "connection_time.csv", "Connection time to charging station [h]", "Share of charging transactions")
-
-SOLAR_DF = pd.read_excel("./input/solar.xlsx", sheet_name="zon")
-SOLAR_W = SOLAR_DF["winterAVG"].values.astype(float)
-SOLAR_S = SOLAR_DF["zomerAVG"].values.astype(float)
 TOTAL_ARR_PER_DAY = 750
-ARRIVAL_SHARE = np.array(ARRIVAL_PROBS)
-LAMDA_HOURS = ARRIVAL_SHARE * TOTAL_ARR_PER_DAY / SECS_PER_HOUR
-LAMDA_MAX = LAMDA_HOURS.max()
+STRATEGIES = ("base", "price", "fcfs", "elfs", "preempt")
+SCENARIOS = ("no_solar", "p6p7_w", "p6p7_s", "p1p2p6p7_w", "p1p2p6p7_s")
 
 
-# Generate next arrival time
-def gen_next_arrival(now: float, rng_arr) -> float:
+def gen_next_arrival(now, rng_arr, rates):
+    """Thin a Poisson process using the 24 hourly arrival rates."""
+    peak = rates.max()
     while True:
-        inter = rng_arr.exponential(1.0 / LAMDA_MAX)
-        t_cand = now + inter
-        hour = int((t_cand % SECS_PER_DAY) // SECS_PER_HOUR)
-        if rng_arr.random() < LAMDA_HOURS[hour] / LAMDA_MAX:
-            return t_cand
-        now = t_cand
+        now += rng_arr.exponential(1.0 / peak)
+        hour = int((now % SECS_PER_DAY) // SECS_PER_HOUR)
+        if rng_arr.random() < rates[hour] / peak:
+            return now
 
 
-# Data classes and simulation components
 @dataclass(order=True)
 class Event:
     time: float
@@ -97,15 +73,15 @@ class FutureEventsList:
 class Vehicle:
     def __init__(self, sim: "Simulation", arrival_time: float):
         self.arrival_time = arrival_time
-        self.kwh = np.random.choice(CHARGE_KWH, p=CHARGE_PROBS)
-        self.conn_hours = np.random.choice(CONN_HOURS, p=CONN_PROBS)
+        self.kwh = sim.rng.choice(sim.inputs.energy[0], p=sim.inputs.energy[1])
+        self.conn_hours = sim.rng.choice(sim.inputs.connection[0], p=sim.inputs.connection[1])
         self.charge_secs = self.kwh / KW_PER_STATION * SECS_PER_HOUR
         min_conn = self.charge_secs * 1.4
         self.stay_secs = max(self.conn_hours * SECS_PER_HOUR, min_conn)
         self.desired_depart_time = self.arrival_time + self.stay_secs
         self.lfs_time = self.desired_depart_time - self.charge_secs
-        self.evt_active = False  # for preempt
-        self.cycle_id = 0  # for preempt
+        self.evt_active = False
+        self.cycle_id = 0
         self.parking: Optional[ParkingPlace] = None
         self.charging_start: Optional[float] = None
         self.charging_end: Optional[float] = None
@@ -126,9 +102,11 @@ class ParkingPlace:
 
 
 class Network:
-    def __init__(self, scenario: str, rng_solar=None):
+    def __init__(self, scenario: str, rng_solar=None, inputs=None):
+        data = inputs if inputs is not None else read_inputs()
+        self.peak_load = defaultdict(float)
         self.load_by_cable: Dict[int, float] = defaultdict(float)
-        self.load_history: Dict[int, list[tuple[float, float]]] = defaultdict(list)  # (dt, load)
+        self.load_history: Dict[int, list[tuple[float, float]]] = defaultdict(list)  # (duration, kW)
         self.load_ts: Dict[int, list[tuple[float, float]]] = defaultdict(list)
         for cid in CABLE_CAPACITY:
             self.load_ts[cid].append((0.0, 0.0))
@@ -141,7 +119,7 @@ class Network:
             "p1p2p6p7_s": [1, 2, 6, 7],
         }
         self.pv_parkings = scenario_map[scenario]
-        self.solar_profile = SOLAR_W if "_w" in scenario else SOLAR_S
+        self.solar_profile = data.winter if "_w" in scenario else data.summer
         self.overload_secs: Dict[int, float] = defaultdict(float)
         self.blackout_secs: Dict[int, float] = defaultdict(float)
         self.last_update_time: float = 0.0
@@ -149,8 +127,10 @@ class Network:
     def update_cable_stats(self, now: float):
         dt = now - self.last_update_time
         for cid, load in self.load_by_cable.items():
-            self.load_history[cid].append((dt, abs(load)))  # update load distribution
-            if self.load_ts[cid][-1][1] != abs(load):  # update load over time
+            if dt > 0:
+                self.peak_load[cid] = max(self.peak_load[cid], abs(load))
+                self.load_history[cid].append((dt, abs(load)))
+            if self.load_ts[cid][-1][1] != abs(load):
                 self.load_ts[cid].append((self.last_update_time, abs(load)))
 
             cap = CABLE_CAPACITY[cid]
@@ -165,11 +145,11 @@ class Network:
             return 0.0
         hour = int((now_secs % SECS_PER_DAY) // SECS_PER_HOUR)
         base_kw = 200 * self.solar_profile[hour]
-        # Gaussian error 15 % truncated at 0 for realism
+        # Truncate the normal distribution at zero to keep generation non-negative.
         sigma = 0.15 * base_kw
         if sigma == 0:
             return 0.0
-        a, b = (0 - base_kw) / sigma, np.inf  # lower-trunc to 0
+        a, b = (0 - base_kw) / sigma, np.inf
         return truncnorm(a, b, loc=base_kw, scale=sigma).rvs(random_state=self.rng_solar)
 
     def add_load(self, park_id: int, kw_delta: float):
@@ -178,7 +158,10 @@ class Network:
 
     def can_add(self, park_id: int, kw_delta: float) -> bool:
         for cid in PARKING_PATHS[park_id]:
-            if abs(self.load_by_cable[cid] + kw_delta) > CABLE_CAPACITY[cid]:
+            # A charging session can reduce an existing solar export overload.
+            old = self.load_by_cable[cid]
+            new = old + kw_delta
+            if abs(new) > CABLE_CAPACITY[cid] and abs(new) >= abs(old):
                 return False
         return True
 
@@ -187,6 +170,16 @@ class Aggregator:
     def __init__(self, sim: "Simulation", parking_places: Dict[int, ParkingPlace]):
         self.sim = sim
         self.pp = parking_places
+
+    def available_parking(self):
+        tried = set()
+        for _ in range(3):
+            pid = self.sim.select_parking(exclude=tried)
+            if self.pp[pid].occupied < self.pp[pid].capacity:
+                return self.pp[pid]
+            tried.add(pid)
+        self.sim.stats["non_served"] += 1
+        return None
 
     def on_vehicle_arrival(self, v: Vehicle):
         raise NotImplementedError
@@ -197,18 +190,11 @@ class Aggregator:
 
 class BaseStrategy(Aggregator):
     def on_vehicle_arrival(self, v: Vehicle):
-        chosen_park = self.sim.select_parking()
-        attempts = 1
-        while attempts <= 3:
-            park = self.pp[chosen_park]
-            if park.occupied < park.capacity:
-                park.occupied += 1
-                v.parking = park
-                self.sim.start_charging(v, chosen_park, max(self.sim.now, v.arrival_time))
-                return
-            chosen_park = self.sim.select_parking(exclude={chosen_park})
-            attempts += 1
-        self.sim.stats['non_served'] += 1
+        park = self.available_parking()
+        if park is not None:
+            park.occupied += 1
+            v.parking = park
+            self.sim.start_charging(v, park.pid, max(self.sim.now, v.arrival_time))
 
     def on_vehicle_depart(self, park_id: int):
         park = self.pp[park_id]
@@ -217,19 +203,12 @@ class BaseStrategy(Aggregator):
 
 class PriceDrivenStrategy(BaseStrategy):
     def on_vehicle_arrival(self, v: Vehicle):
-        chosen_park = self.sim.select_parking()
-        attempts = 1
-        while attempts <= 3:
-            park = self.pp[chosen_park]
-            if park.occupied < park.capacity:
-                park.occupied += 1
-                v.parking = park
-                best_start = self.get_best_start_time(v.arrival_time, v.desired_depart_time, v.charge_secs)
-                self.sim.schedule_event(best_start, self.sim.start_charging, v, park.pid, best_start)
-                return
-            chosen_park = self.sim.select_parking(exclude={chosen_park})
-            attempts += 1
-        self.sim.stats['non_served'] += 1
+        park = self.available_parking()
+        if park is not None:
+            park.occupied += 1
+            v.parking = park
+            best_start = self.get_best_start_time(v.arrival_time, v.desired_depart_time, v.charge_secs)
+            self.sim.schedule_event(best_start, self.sim.start_charging, v, park.pid, best_start)
 
     def cost_eur(self, start_secs: float, charge_secs: float) -> float:
         cost = 0.0
@@ -246,19 +225,23 @@ class PriceDrivenStrategy(BaseStrategy):
             cur += dt
         return cost
 
-    def get_best_start_time(self, arrival_time: float, desired_depart_time: float, charge_secs: float) -> float:
+    def get_best_start_time(
+        self, arrival_time: float, desired_depart_time: float, charge_secs: float
+    ) -> float:
         latest_start = max(arrival_time, desired_depart_time - charge_secs)
         best_start = arrival_time
         best_cost = float('inf')
         cands = {arrival_time, latest_start}
         day0 = int(arrival_time // SECS_PER_DAY)
-        day1 = int(latest_start // SECS_PER_DAY)
+        day1 = int(desired_depart_time // SECS_PER_DAY)
         for day in range(day0, day1 + 1):
             day_base = day * SECS_PER_DAY
             for h0, _, _ in PRICE_LEVELS:
                 t0 = day_base + h0 * SECS_PER_HOUR
-                if arrival_time <= t0 <= latest_start:
-                    cands.add(t0)
+                # The cost slope changes when either end crosses a tariff boundary.
+                for start in (t0, t0 - charge_secs):
+                    if arrival_time <= start <= latest_start:
+                        cands.add(start)
 
         for t in sorted(cands):
             cost = self.cost_eur(t, charge_secs)
@@ -275,25 +258,18 @@ class FCFSStrategy(Aggregator):
         self.wait_q: deque[Vehicle] = deque()
 
     def on_vehicle_arrival(self, v: Vehicle):
-        pid = self.sim.select_parking()
-        attempts = 1
-        while attempts <= 3:
-            park = self.pp[pid]
-            if park.occupied < park.capacity:
-                park.occupied += 1
-                v.parking = park
-                self.wait_q.append(v)
-                self.try_start_waiting()
-                return
-            pid = self.sim.select_parking(exclude={pid})
-            attempts += 1
-        self.sim.stats['non_served'] += 1
+        park = self.available_parking()
+        if park is not None:
+            park.occupied += 1
+            v.parking = park
+            self.wait_q.append(v)
+            self.try_start_waiting()
 
     def on_vehicle_depart(self, park_id: int):
         park = self.pp[park_id]
         park.occupied -= 1
 
-    def try_start_waiting(self):  # activate waiting vehicles
+    def try_start_waiting(self):
         started = True
         while started and self.wait_q:
             started = False
@@ -330,11 +306,12 @@ class PreemptiveStrategy(ELFSStrategy):
         still = over_kw.copy()
         victims = sorted(
             (veh for p in self.pp.values() for veh in p.active),
-            key=lambda x: x.lfs_time, reverse=True)
+            key=lambda x: x.lfs_time,
+            reverse=True,
+        )
         for v in victims:
             if not any(cid in still for cid in PARKING_PATHS[v.parking.pid]):
                 continue
-            # Interrupt the vehicle charging
             self.sim.handle_charging_end(v, v.parking.pid, v.cycle_id, finished=False)
             for cid in PARKING_PATHS[v.parking.pid]:
                 if cid in still:
@@ -342,14 +319,18 @@ class PreemptiveStrategy(ELFSStrategy):
                     if still[cid] <= 0:
                         still.pop(cid)
             if not still:
-                break  # all cables are safe
+                break
 
 
-# Simulation class to run the DES
 class Simulation:
-    def __init__(self, strategy_key: str, scenario: str, horizon_days: int, rng_seed: int):
-        np.random.seed(rng_seed)
-        random.seed(rng_seed)
+    def __init__(self, strategy_key: str, scenario: str, horizon_days: int, rng_seed: int, inputs=None):
+        if horizon_days < 1:
+            raise ValueError("horizon must be positive")
+        if scenario not in SCENARIOS:
+            raise ValueError(f"Unknown scenario: {scenario}")
+        self.inputs = inputs if inputs is not None else read_inputs()
+        self.rates = self.inputs.arrival_probs * TOTAL_ARR_PER_DAY / SECS_PER_HOUR
+        self.rng = np.random.RandomState(rng_seed)
         self.rng_solar = np.random.default_rng(rng_seed + 100)
         self.rng_arr = np.random.default_rng(rng_seed + 23)
         self.strategy_key = strategy_key
@@ -357,7 +338,7 @@ class Simulation:
         self.horizon_days = horizon_days
         self.now = 0.0
         self.current_day = 0
-        self.net = Network(scenario, rng_solar=self.rng_solar)
+        self.net = Network(scenario, rng_solar=self.rng_solar, inputs=self.inputs)
         self.parking_places: Dict[int, ParkingPlace] = {pid: ParkingPlace(pid) for pid in PARKING_STATIONS}
         strat_map = {
             'base': BaseStrategy,
@@ -378,17 +359,17 @@ class Simulation:
     def schedule_event(self, time: float, handler: Callable, *args):
         self.fel.schedule(Event(time, lambda: handler(*args)))
 
-    # Event handlers
     def handle_vehicle_arrival(self):
         v = Vehicle(self, self.now)
         self.stats['arrivals'] += 1
         self.arrivals_per_day[self.current_day] += 1
         self.aggregator.on_vehicle_arrival(v)
-        t_next = gen_next_arrival(self.now, self.rng_arr)
+        t_next = gen_next_arrival(self.now, self.rng_arr, self.rates)
         if t_next < self.horizon_days * SECS_PER_DAY:
             self.schedule_event(t_next, self.handle_vehicle_arrival)
 
     def handle_charging_end(self, v: Vehicle, park_id: int, cycle_id: int, finished=True):
+        # Pausing leaves the old completion event in the queue. Resuming starts a new cycle.
         if cycle_id != v.cycle_id:
             return
         if not v.evt_active:
@@ -409,13 +390,13 @@ class Simulation:
             v.charging_end = self.now
             if hasattr(self.aggregator, "try_start_waiting"):
                 self.aggregator.try_start_waiting()
-            if v.delay > 0:
+            if v.delay > 1e-6:
                 self.stats['delayed'] += 1
                 self.stats['delay_time'] += v.delay
                 if v.delay > self.stats['max_delay']:
                     self.stats['max_delay'] = v.delay
                 self.aggregator.on_vehicle_depart(park_id)
-            elif abs(v.delay - 0) < 1e-6:
+            elif v.delay >= -1e-6:
                 self.aggregator.on_vehicle_depart(park_id)
             else:
                 self.schedule_event(v.desired_depart_time, self.handle_vehicle_depart, v, park_id)
@@ -433,9 +414,9 @@ class Simulation:
                 self.pv_now[pid] = new_kw
 
         over_dict = {
-            cid: abs(load) - CABLE_CAPACITY[cid]
+            cid: load - CABLE_CAPACITY[cid]
             for cid, load in self.net.load_by_cable.items()
-            if abs(load) > CABLE_CAPACITY[cid]
+            if load > CABLE_CAPACITY[cid]
         }
         if over_dict and hasattr(self.aggregator, "handle_solar_drop"):
             self.aggregator.handle_solar_drop(over_dict)
@@ -443,10 +424,9 @@ class Simulation:
         if hasattr(self.aggregator, "try_start_waiting"):
             self.aggregator.try_start_waiting()
 
-        if (self.now + SECS_PER_HOUR < self.horizon_days * SECS_PER_DAY):
+        if self.now + SECS_PER_HOUR < self.horizon_days * SECS_PER_DAY:
             self.schedule_event(self.now + SECS_PER_HOUR, self.handle_solar_update)
 
-    # For three tries to select a parking place
     def select_parking(self, exclude: set[int] | None = None) -> int:
         idxs = list(range(7))
         probs = PARKING_FIRST_CHOICE.copy()
@@ -455,7 +435,7 @@ class Simulation:
                 idxs.remove(ex - 1)
                 probs[ex - 1] = 0
             probs /= probs.sum()
-        return np.random.choice([i + 1 for i in idxs], p=probs[idxs])
+        return self.rng.choice([i + 1 for i in idxs], p=probs[idxs])
 
     def start_charging(self, v: Vehicle, park_id: int, start_time: float):
         park = self.parking_places[park_id]
@@ -469,157 +449,96 @@ class Simulation:
         self.schedule_event(finish_time, self.handle_charging_end, v, park_id, v.cycle_id)
 
     def advance(self):
-        # schedule first arrival and initial solar update
-        t_next = gen_next_arrival(self.now, self.rng_arr)
+        t_next = gen_next_arrival(self.now, self.rng_arr, self.rates)
         self.schedule_event(t_next, self.handle_vehicle_arrival)
         if self.scenario != "no_solar":
             self.schedule_event(self.now, self.handle_solar_update)
 
-        # Main DES loop
-        while self.current_day < self.horizon_days:
+        end = self.horizon_days * SECS_PER_DAY
+        while self.now < end:
             evt = self.fel.next()
-            if evt is None:
+            if evt is None or evt.time >= end:
                 break
             self.now = evt.time
             self.current_day = int(self.now // SECS_PER_DAY)
             evt.handler()
+        # The last load persists until the cutoff, even if no event fires then.
+        self.net.update_cable_stats(end)
+        self.now = end
+        self.current_day = self.horizon_days
 
-    # collect results
     def results(self) -> Tuple[pd.DataFrame, pd.DataFrame]:
         cable_metrics = []
         for cid in sorted(CABLE_CAPACITY):
             total_time = self.horizon_days * SECS_PER_DAY
             cable_metrics.append({
                 'cable': cid,
-                'max_load(kW)': abs(self.net.load_by_cable[cid]),
+                'max_load(kW)': self.net.peak_load[cid],
                 'overload(%)': 100 * self.net.overload_secs[cid] / total_time,
                 'blackout(%)': 100 * self.net.blackout_secs[cid] / total_time,
             })
+        arrivals = self.stats["arrivals"]
         veh_metrics = {
             'arrivals': self.stats['arrivals'],
             'served': self.stats['arrivals'] - self.stats['non_served'],
             'non_served': self.stats['non_served'],
-            'non_served(%)': 100 * self.stats['non_served'] / self.stats['arrivals'],
+            'non_served(%)': 100 * self.stats['non_served'] / arrivals if arrivals else 0.0,
             'delayed': self.stats['delayed'],
-            'delayed(%)': 100 * self.stats['delayed'] / self.stats['arrivals'],
+            'delayed(%)': 100 * self.stats['delayed'] / arrivals if arrivals else 0.0,
             'max_delay(h)': self.stats['max_delay'] / SECS_PER_HOUR if self.stats['delayed'] > 0 else 0.0,
-            'avg_delay(h)': self.stats['delay_time'] / (self.stats['delayed'] * SECS_PER_HOUR) if self.stats[
-                                                                                                      'delayed'] > 0 else 0.0,
+            'avg_delay(h)': (
+                self.stats['delay_time'] / (self.stats['delayed'] * SECS_PER_HOUR)
+                if self.stats['delayed'] else 0.0
+            ),
         }
         return pd.DataFrame(cable_metrics), pd.DataFrame([veh_metrics])
 
 
-# Run experiment and generate results
 def run_experiment(args):
-    print("\nLoading input and running simulation...")
-    cable_collect = []
-    veh_collect = []
-    all_daily = []
+    folder = input_folder()
+    inputs = read_inputs(folder)
+    source = "synthetic example" if folder.resolve() == EXAMPLE.resolve() else "supplied data"
+    print(f"Inputs: {source} | {folder}")
+    print(f"{args.strategy}, {args.scenario}, runs={args.runs}, days={args.horizon}, seed={args.seed}")
+    cables, vehicles = [], []
     for run in range(args.runs):
-        sim = Simulation(args.strategy, args.scenario, args.horizon, rng_seed=args.seed + run)
+        sim = Simulation(args.strategy, args.scenario, args.horizon, args.seed + run, inputs)
         sim.advance()
-        df_c, df_v = sim.results()
-        cable_collect.append(df_c)
-        veh_collect.append(df_v)
+        cable, vehicle = sim.results()
+        cables.append(cable)
+        vehicles.append(vehicle)
+    cable_stats = pd.concat(cables).groupby("cable").agg(["mean", "std"])
+    vehicle_stats = pd.concat(vehicles).agg(["mean", "std"])
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    suffix = f"{args.strategy}_{args.scenario}.csv"
+    cable_stats.to_csv(args.output_dir / f"cables_{suffix}")
+    vehicle_stats.to_csv(args.output_dir / f"vehicles_{suffix}")
+    print("Cable statistics (mean and sample standard deviation)")
+    print(cable_stats.to_string())
+    print("Vehicle statistics (mean and sample standard deviation)")
+    print(vehicle_stats.to_string())
 
-        df_day = pd.DataFrame({
-            'run': run,
-            'day': np.arange(args.horizon),
-            'arrivals': sim.arrivals_per_day
-        })
-        all_daily.append(df_day)
 
-    daily_df = pd.concat(all_daily, ignore_index=True)
-    cables = pd.concat(cable_collect).groupby('cable').agg(['mean', 'std'])
-    vehicles = pd.concat(veh_collect).agg(['mean', 'std'])
-
-    day_stats = (
-        daily_df
-        .groupby('day')['arrivals']
-        .agg(['mean', 'std'])
-        .rename_axis('simulation day')
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Smart Charging in Polderwijk")
+    parser.add_argument("--strategy", required=True, choices=STRATEGIES)
+    parser.add_argument("--scenario", required=True, choices=SCENARIOS)
+    parser.add_argument("--runs", type=int, default=10, help="Independent replications")
+    parser.add_argument("--horizon", type=int, default=30, help="Days per replication")
+    parser.add_argument("--seed", type=int, default=42, help="First replication's seed")
+    parser.add_argument(
+        "--output-dir", type=Path, default=Path(os.environ.get("CHARGING_OUTPUT_DIR", "output"))
     )
-    # print("\nArrivals per day (across all runs):")
-    # print(day_stats.to_string(float_format='%.2f'))
-
-    overall_mean = daily_df['arrivals'].mean()
-    overall_std = daily_df['arrivals'].std(ddof=1)
-    # print(f"\nOverall arrivals per day: {overall_mean:.2f} +/- {overall_std:.2f}")
-
-    cables.to_csv(f"{OUTPUT_FOLDER}/cables_{args.strategy}_{args.scenario}.csv")
-    vehicles.to_csv(f"{OUTPUT_FOLDER}/vehicles_{args.strategy}_{args.scenario}.csv")
-
-    print("\nCable statistics (mean +/- std):\n", cables)
-    print("\nVehicle statistics (mean +/- std):\n", vehicles)
-    print("\n")
-
-    # average max load per cable plots visualisation
-    def plot_peak_load_per_cable():
-        data = cables['max_load(kW)']['mean'].reset_index(drop=True)
-        plot = data.plot(title="Max load per Cable.  Strategy: %s,  Scenario: %s" % (args.strategy, args.scenario))
-        plot.set_xlabel("Cable ID")
-        plot.set_ylabel("kW")
-        plot.set_xticks(range(len(data)))
-        plot.grid(True)
-        plt.tight_layout()
-        plt.show()
-
-    # plot_peak_load_per_cable() # Uncomment to show the plot
-
-    # Load distribution per cable
-    def plot_cable_hist(sim: Simulation, cid: int, bins=20):
-        dt_list, load_list = zip(*sim.net.load_history[cid])
-        hours = np.array(dt_list) / SECS_PER_HOUR
-        plt.figure()
-        plt.hist(load_list, bins=bins, weights=hours, edgecolor='black')
-        plt.title(f"Cable {cid} load distribution\n"
-                  f"Scenario: {sim.scenario}, Strategy: {sim.strategy_key}")
-        plt.xlabel("Absolute load (kW)")
-        plt.ylabel("Total time (h)")
-        plt.tight_layout()
-        plt.show()
-
-    # plot_cable_hist(sim, cid=1) # Uncomment to show the plot
-
-    # Load over time per cable
-    def plot_cable_timeseries(sim: "Simulation", cid: int, time_unit="h"):  # 'h', 'd', or 's'
-        times, loads = zip(*sim.net.load_ts[cid])
-        if time_unit == "h":
-            times = np.array(times) / SECS_PER_HOUR
-            xlabel = "Simulation time (hours)"
-        elif time_unit == "d":
-            times = np.array(times) / SECS_PER_DAY
-            xlabel = "Simulation time (days)"
-        else:
-            times = np.array(times)
-            xlabel = "Simulation time (seconds)"
-        times = np.append(times, sim.now / (SECS_PER_HOUR if time_unit == 'h' else
-                                            SECS_PER_DAY if time_unit == 'd' else 1))
-        loads = np.append(loads, loads[-1])
-        plt.figure(figsize=(10, 3))
-        plt.step(times, loads, where="post")
-        plt.title(f"Cable {cid} Load over time\nStrategy: {sim.strategy_key}, Scenario: {sim.scenario}")
-        plt.xlabel(xlabel)
-        plt.ylabel("Load (kW)")
-        plt.grid(True, alpha=.3)
-        plt.tight_layout()
-        plt.show()
-    # plot_cable_timeseries(sim, cid=1, time_unit="h") # Uncomment to show the plot
+    args = parser.parse_args(argv)
+    if args.runs < 1 or args.horizon < 1:
+        parser.error("--runs and --horizon must be positive")
+    if args.seed < 0 or args.seed + args.runs > 2**32:
+        parser.error("All seeds must fit in the 32-bit unsigned range")
+    try:
+        run_experiment(args)
+    except (OSError, ValueError) as err:
+        parser.error(str(err))
 
 
-def main():
-    parser = argparse.ArgumentParser(description="INFOMOFS Smart Charging in Polderwijk")
-    parser.add_argument('--strategy', required=True, choices=['base', 'price', 'fcfs', 'elfs', 'preempt'],
-                        help='charging control strategy')
-    parser.add_argument('--scenario', required=True,
-                        choices=['no_solar', 'p6p7_w', 'p6p7_s', 'p1p2p6p7_w', 'p1p2p6p7_s'],
-                        help='solar panel scenario')
-    parser.add_argument('--runs', type=int, default=10, help='independent replications')
-    parser.add_argument('--horizon', type=int, default=30, help='days per replication')
-    parser.add_argument('--seed', type=int, default=42, help='RNG seed')
-    args = parser.parse_args()
-    run_experiment(args)
-
-
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()

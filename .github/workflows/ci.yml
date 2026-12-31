@@ -1,0 +1,41 @@
+name: Smart charging
+on: [push, pull_request, workflow_dispatch]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Build Docker image
+        run: docker build -t charging:check .
+      - name: Run tests
+        run: docker run --rm --network none charging:check python -m unittest discover -s tests -v
+      - name: Replay all 25 charging and solar combinations
+        run: docker run --rm --network none charging:check python -m verification.check_matrix
+      - name: Compare CSV files from two runs
+        shell: bash
+        run: |
+          set -euo pipefail
+          for run in first second; do
+            mkdir -p "output/$run"
+            docker run --rm --network none --user "$(id -u):$(id -g)" \
+              -v "$PWD/output/$run:/app/output" charging:check
+            test -s "output/$run/cables_preempt_p6p7_s.csv"
+            test -s "output/$run/vehicles_preempt_p6p7_s.csv"
+          done
+          diff -r output/first output/second
+      - name: Compare solar scenarios with the baseline
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm --network none --user "$(id -u):$(id -g)" \
+            -v "$PWD/output:/app/output" charging:check \
+            python output_analysis.py --strategy preempt --metric 'delayed(%)' \
+              --runs 2 --horizon 1 --seed 42 --output output/comparison.csv
+          test "$(wc -l < output/comparison.csv)" -eq 9

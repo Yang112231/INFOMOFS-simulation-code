@@ -1,207 +1,119 @@
+"""Compare each solar configuration with no solar power for one charging policy."""
+
+import argparse
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
 from scipy import stats
-from scipy.stats import truncnorm
-import openpyxl
-from simulation import Simulation
 
-strategy_list = [
-    'base',
-    'price',
-    'fcfs',
-    'elfs',
-    'preempt',
-]
-
-scenario_list = [
-    'no_solar',
-    'p6p7_w',
-    'p6p7_s',
-    'p1p2p6p7_w',
-    'p1p2p6p7_s',
-]
+from simulation import SCENARIOS, STRATEGIES, Simulation
 
 
-# -------- Paired t-test --------
+METRICS = ("delayed(%)", "non_served(%)")
+
+
+def _sample(values):
+    a = np.asarray(values, dtype=float)
+    if a.ndim != 1 or a.size < 2 or not np.isfinite(a).all():
+        raise ValueError("Each sample needs at least two finite observations")
+    return a
+
+
+def _interval(diff, se, df):
+    margin = stats.t.ppf(0.975, df) * se
+    return (diff - margin, diff + margin), margin
+
+
 def paired(strategy_A, strategy_B):
-    strategy_A = np.array(strategy_A)
-    strategy_B = np.array(strategy_B)
-    paired_diff = strategy_A - strategy_B
-    mean_diff = np.mean(paired_diff)
-    se = np.std(paired_diff, ddof=1) / np.sqrt(len(paired_diff))
-    margin = stats.t.ppf(0.975, df=len(paired_diff) - 1) * se
-    ci_paired = (mean_diff - margin, mean_diff + margin)
-    return ci_paired, margin
+    """Pair runs by seed, in input order."""
+    a, b = _sample(strategy_A), _sample(strategy_B)
+    if a.size != b.size:
+        raise ValueError("Paired observations must have equal sample sizes")
+    d = a - b
+    return _interval(d.mean(), d.std(ddof=1) / np.sqrt(d.size), d.size - 1)
 
 
-# -------- Welch's t-test --------
 def welch(strategy_A, strategy_B):
-    strategy_A = np.array(strategy_A)
-    strategy_B = np.array(strategy_B)
-    mean_A, mean_B = np.mean(strategy_A), np.mean(strategy_B)
-    diff = mean_A - mean_B
-    s1, s2 = np.var(strategy_A, ddof=1), np.var(strategy_B, ddof=1)
-    se_welch = np.sqrt(s1 / len(strategy_A) + s2 / len(strategy_B))
-    df_welch = (s1 / 10 + s2 / 10) ** 2 / ((s1 / 10) ** 2 / 9 + (s2 / 10) ** 2 / 9)
-    margin_welch = stats.t.ppf(0.975, df=df_welch) * se_welch
-    ci_welch = (diff - margin_welch, diff + margin_welch)
-    return ci_welch, margin_welch
+    a, b = _sample(strategy_A), _sample(strategy_B)
+    diff = a.mean() - b.mean()
+    u, v = a.var(ddof=1) / a.size, b.var(ddof=1) / b.size
+    if u + v == 0:
+        # With two constant samples the Welch degrees of freedom are undefined.
+        return (diff, diff), 0.0
+    df = (u + v) ** 2 / (u ** 2 / (a.size - 1) + v ** 2 / (b.size - 1))
+    return _interval(diff, np.sqrt(u + v), df)
 
 
-def return_dataframe(data):
-    columns = {}
-    for item in data:
-        for key, value in item.items():
-            columns[key] = value
-    df = pd.DataFrame(columns)
-    return df
-
-
-def run_case(strategy, comparison_parameters, scenario, runs: int, horizon: int, seed: int):
-    cable_collect = []
-    veh_collect = []
+def run_case(strategy, metric, scenario, runs, horizon, seed):
+    values = []
     for run in range(runs):
         sim = Simulation(strategy, scenario, horizon, rng_seed=seed + run)
         sim.advance()
-        df_c, df_v = sim.results()
-        cable_collect.append(df_c)
-        veh_collect.append(df_v)
-    # cables = pd.concat(cable_collect)
-    vehicles = pd.concat(veh_collect)
-    vehicles_mean = pd.concat(veh_collect).agg(['mean'])
-    vehicles_std = pd.concat(veh_collect).agg(['std'])
-    return vehicles[comparison_parameters], vehicles_mean[comparison_parameters], vehicles_std[comparison_parameters]
+        _, vehicles = sim.results()
+        values.append(vehicles[metric].iloc[0])
+    return _sample(values)
 
 
-# same seed for each run with scenarios
-def table_list_mean_std(strategy, comparison_parameters, runs: int, horizon: int, seed: int):
-    data = []
-    data_mean = []
-    data_std = []
-    for scenario in scenario_list:
-        parameters, parameter_mean, parameter_std = run_case(strategy, comparison_parameters, scenario, runs, horizon,
-                                                             seed)
-        parameters = parameters.to_string(index=False)
-        parameters = [float(x.strip()) for x in parameters.split('\n')]
-        parameter_mean = [float(x) for x in parameter_mean]
-        data.append({
-            scenario: parameters,
-        })
-        data_mean.append({
-            scenario: parameter_mean[0],
-        })
-        data_std.append({
-            scenario: parameter_std.iloc[0],
-        })
-    df = return_dataframe(data)
-    for i, scenario in enumerate(scenario_list):
-        df.loc['mean', scenario] = data_mean[i][scenario]
-        df.loc['std', scenario] = data_std[i][scenario]
-    print(df)
-    return data, data_mean
+def run_experiment(strategy, comparison_parameters, runs=10, horizon=30, seed=42):
+    """Return one row per method and non-baseline scenario, in percentage points."""
+    metric = comparison_parameters
+    if strategy not in STRATEGIES or metric not in METRICS:
+        raise ValueError("Unknown strategy or comparison metric")
+    if runs < 2 or horizon < 1:
+        raise ValueError("Use at least two runs and a positive horizon")
+    if seed < 0 or seed + (len(SCENARIOS) + 1) * runs > 2**32:
+        raise ValueError("All replication seeds must fit in the 32-bit unsigned range")
+
+    rows = []
+    for method, interval in (("paired", paired), ("welch", welch)):
+        # Welch needs a separate seed range for each scenario, including the baseline.
+        samples = {}
+        for i, scenario in enumerate(SCENARIOS):
+            start = seed if method == "paired" else seed + (i + 1) * runs
+            samples[scenario] = run_case(strategy, metric, scenario, runs, horizon, start)
+        baseline = samples["no_solar"]
+        for scenario in SCENARIOS[1:]:
+            sample = samples[scenario]
+            (low, high), _ = interval(sample, baseline)
+            rows.append({
+                "strategy": strategy, "metric": metric, "runs": runs,
+                "horizon_days": horizon, "seed": seed, "method": method,
+                "scenario": scenario, "mean_pct": sample.mean(),
+                "std_pct": sample.std(ddof=1), "no_solar_mean_pct": baseline.mean(),
+                "no_solar_std_pct": baseline.std(ddof=1),
+                "difference_pp": sample.mean() - baseline.mean(),
+                "ci95_low_pp": low, "ci95_high_pp": high,
+            })
+    return pd.DataFrame(rows)
 
 
-# random seed for each run with scenarios
-def w_table_list_mean_std(strategy, comparison_parameters, runs: int, horizon: int, seed: int):
-    data = []
-    data_mean = []
-    data_std = []
-    for scenario in scenario_list:
-        parameters, parameter_mean, parameter_std = run_case(strategy, comparison_parameters, scenario, runs, horizon,
-                                                             seed)
-        parameters = parameters.to_string(index=False)
-        parameters = [float(x.strip()) for x in parameters.split('\n')]
-        parameter_mean = [float(x) for x in parameter_mean]
-        data.append({
-            scenario: parameters,
-        })
-        data_mean.append({
-            scenario: parameter_mean[0],
-        })
-        data_std.append({
-            scenario: parameter_std.iloc[0],
-        })
-        seed += 10
-    df = return_dataframe(data)
-    for i, scenario in enumerate(scenario_list):
-        df.loc['mean', scenario] = data_mean[i][scenario]
-        df.loc['std', scenario] = data_std[i][scenario]
-    print(df)
-    return data, data_mean
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--strategy", choices=STRATEGIES)
+    parser.add_argument("--metric", choices=METRICS)
+    parser.add_argument("--runs", type=int, default=10)
+    parser.add_argument("--horizon", type=int, default=30, help="Days per run")
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--output", type=Path, help="Optional summary CSV path")
+    args = parser.parse_args(argv)
+    if args.strategy is None and args.metric is None:
+        args.strategy = input("strategy: ").strip()
+        args.metric = input("comparison parameter: ").strip()
+    elif args.strategy is None or args.metric is None:
+        parser.error("Supply --strategy and --metric together")
+    try:
+        summary = run_experiment(args.strategy, args.metric, args.runs, args.horizon, args.seed)
+    except ValueError as exc:
+        parser.error(str(exc))
+    print(f"{args.strategy}, {args.metric}, runs={args.runs}, days={args.horizon}, seed={args.seed}")
+    print("Solar minus no solar, individual 95% intervals in percentage points")
+    print(summary[["method", "scenario", "difference_pp", "ci95_low_pp", "ci95_high_pp"]]
+          .to_string(index=False))
+    if args.output is not None:
+        args.output.parent.mkdir(exist_ok=True, parents=True)
+        summary.to_csv(args.output, index=False)
 
 
-def p_w_test(data, data_mean, w_data, w_data_mean):
-    ray = []
-    w_ray = []
-    data_analysis = []
-    p_interval = []
-    p_half_length = []
-    w_interval = []
-    w_half_length = []
-    index = [i for i in range(2, len(scenario_list) + 1)]
-    data_analysis.append({
-        'i': index,
-    })
-    for i, scenario in enumerate(scenario_list):
-        if i == 0:
-            value = data_mean[i][scenario]
-            w_value = w_data_mean[i][scenario]
-            pw_value = data[i][scenario]
-            w_pw_value = w_data[i][scenario]
-        else:
-            p_interval_value, p_half_value = paired(data[i][scenario], pw_value)
-            w_interval_value, w_half_value = welch(w_data[i][scenario], w_pw_value)
-            ray.append(np.array(data_mean[i][scenario]) - np.array(value))
-            w_ray.append(np.array(w_data_mean[i][scenario]) - np.array(w_value))
-            p_interval.append(p_interval_value)
-            p_half_length.append(p_half_value)
-            w_interval.append(w_interval_value)
-            w_half_length.append(w_half_value)
-    data_analysis.append({
-        'X_i-X_1': [float(num) for num in ray],
-        'p_half_length': [float(num) for num in p_half_length],
-        'p_interval': [(float(x), float(y)) for x, y in p_interval],
-        'X"_i-X"_1': [float(num) for num in w_ray],
-        'w_half_length': [float(num) for num in w_half_length],
-        'w_interval': [(float(x), float(y)) for x, y in w_interval],
-    })
-    df = return_dataframe(data_analysis)
-
-    # set pandas display options to show all columns
-    pd.set_option('display.max_columns', None)  # show all columns
-    pd.set_option('display.expand_frame_repr', False)  # display without line breaks
-    print(df)
-
-
-def run_experiment(strategy, comparison_parameters, runs: int, horizon: int, seed: int):
-    # compare different scenarios # standard: strategy + no_solar
-    print(
-        "\nSimulation results (mean and variance) for {} under {} strategy with same seed:".format(
-            comparison_parameters,
-            strategy))
-    data, data_mean = table_list_mean_std(strategy, comparison_parameters, runs, horizon, seed)  # same seed
-    print(
-        "\nSimulation results (mean and variance) for {} under {} strategy with random seed:".format(
-            comparison_parameters,
-            strategy))
-    w_data, w_data_mean = w_table_list_mean_std(strategy, comparison_parameters, runs, horizon,
-                                                seed + 10)  # random seed
-    # paired-t and welch test
-    print("\nIndividual 97.5 percent confidence intervals for all comparisons with the standard system ({}+{}):".format(
-        strategy, strategy_list[0]))
-    p_w_test(data, data_mean, w_data, w_data_mean)
-
-
-def main():
-    # choose 1 strategy(+ no_solar scenario) as a standard system
-    strategy = input("strategy:")  # strategy:   base | price | fcfs | elfs | preempt
-    # choose 1 parameter to compare different scenarios
-    comparison_parameters = input("comparison parameter:")  # non_served(%) | delayed(%)
-    runs = 10
-    horizon = 30
-    seed = 42
-    run_experiment(strategy, comparison_parameters, runs, horizon, seed)
-
-
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()

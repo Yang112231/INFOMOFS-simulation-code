@@ -1,0 +1,15 @@
+/input/
+/output/
+/expand_output/
+/verification/*.txt
+/VERIFICATION.md
+.idea/
+.venv/
+venv/
+.env
+.env.*
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.DS_Store
+Thumbs.db
